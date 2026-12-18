@@ -6,7 +6,6 @@ An R analysis of housing production in the seven-county Twin Cities metro area: 
 
 Metropolitan Council housing production data (`DataDownload-HSGPRODCALCUNIONVW.csv`, 93,600 rows). Each row is one combination of community, year, housing type, tenure and cost level, with the number of units (`QUANTITY`).
 
-The data file is not included in this repository. Download it from the Metropolitan Council's open data site and place it in the same folder as the `.Rmd` file. (Add the download link here.)
 
 ## Files
 
