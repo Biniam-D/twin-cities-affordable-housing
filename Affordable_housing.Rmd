@@ -1,0 +1,377 @@
+---
+title: "Twin Cities Affordable Housing Production, 2019-2024"
+author: "Biniam Degaga"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.5)
+```
+
+## 1. Purpose and data
+
+This analysis looks at how much housing was produced in the seven-county Twin Cities metro area from 2019 to 2024, what type it was, who it was affordable to, and where it was built.
+
+**Data:** Metropolitan Council housing production data (`DataDownload-HSGPRODCALCUNIONVW.csv`). Each row is one combination of community, year, housing type, tenure and cost level, with the number of units (`QUANTITY`).
+
+**How to run this file:** put the CSV in the same folder as this file, then click Knit.
+
+```{r libraries}
+library(tidyverse)
+library(scales)
+```
+
+```{r load}
+# CO_CODE has leading zeros (for example "003"), so it is read as text
+housing <- read_csv(
+  "DataDownload-HSGPRODCALCUNIONVW.csv",
+  col_types = cols(CO_CODE = col_character()),
+  show_col_types = FALSE
+)
+
+dim(housing)
+glimpse(housing)
+```
+
+## 2. Data quality checks
+
+Before analyzing anything, check that the data is complete and consistent.
+
+```{r checks}
+key_cols <- c("COCTU_ID", "YEAR", "HOUSING_TYPE_DESC", "HOUSING_TENURE", "HOUSING_COST")
+
+checks <- tibble(
+  check = c(
+    "Rows",
+    "Columns",
+    "Missing values (all columns)",
+    "Negative unit counts",
+    "Duplicate rows on community + year + type + tenure + cost",
+    "Years covered",
+    "Communities (cities, townships, unorganized territories)",
+    "Counties"
+  ),
+  result = c(
+    nrow(housing),
+    ncol(housing),
+    sum(is.na(housing)),
+    sum(housing$QUANTITY < 0),
+    sum(duplicated(housing[key_cols])),
+    paste(min(housing$YEAR), "to", max(housing$YEAR)),
+    n_distinct(housing$COCTU_ID),
+    n_distinct(housing$CO_CODE)
+  )
+)
+checks
+
+# Every year should have the same number of rows
+housing |> count(YEAR, name = "rows")
+```
+
+All checks pass: no missing values, no negative counts, no duplicate rows, and the same number of rows in every year.
+
+## 3. Labels used in the analysis
+
+The raw data uses codes. These tables give them readable names.
+
+**Cost level.** `HOUSING_COST` is the income level a unit is affordable to, as a percent of area median income (AMI). `MKT` means market rate.
+
+```{r labels}
+cost_labels <- tribble(
+  ~HOUSING_COST, ~cost_label,              ~cost_group,
+  "AFF_LE_30",   "30% AMI or less",        "Affordable (80% AMI or less)",
+  "AFF_31_50",   "31-50% AMI",             "Affordable (80% AMI or less)",
+  "AFF_51_60",   "51-60% AMI",             "Affordable (80% AMI or less)",
+  "AFF_61_80",   "61-80% AMI",             "Affordable (80% AMI or less)",
+  "AFF_81_115",  "81-115% AMI",            "Moderate (81-115% AMI)",
+  "MKT",         "Market rate",            "Market rate"
+)
+
+county_labels <- tribble(
+  ~CO_CODE, ~county,
+  "003",    "Anoka",
+  "019",    "Carver",
+  "037",    "Dakota",
+  "053",    "Hennepin",
+  "123",    "Ramsey",
+  "139",    "Scott",
+  "163",    "Washington"
+)
+
+housing <- housing |>
+  left_join(cost_labels, by = "HOUSING_COST") |>
+  left_join(county_labels, by = "CO_CODE") |>
+  mutate(
+    cost_group = factor(
+      cost_group,
+      levels = c("Affordable (80% AMI or less)", "Moderate (81-115% AMI)", "Market rate")
+    )
+  )
+
+# Confirm every row got a label
+sum(is.na(housing$cost_group))
+sum(is.na(housing$county))
+```
+
+**Assumption:** "Affordable" here means affordable to households at or below 80% of area median income (the four `AFF_` levels up to 61-80%). The 81-115% level is shown separately. The dataset documentation should be checked to confirm these definitions.
+
+## 4. Production trend
+
+```{r by-year}
+production_by_year <- housing |>
+  group_by(YEAR) |>
+  summarise(total_units = sum(QUANTITY), .groups = "drop") |>
+  arrange(YEAR) |>
+  mutate(
+    yoy_change = total_units - lag(total_units),
+    pct_change = round(yoy_change / lag(total_units) * 100, 1)
+  )
+
+production_by_year
+```
+
+```{r trend-summary}
+total_6yr <- sum(production_by_year$total_units)
+peak_year <- production_by_year |> slice_max(total_units, n = 1)
+lowest_year <- production_by_year |> slice_min(total_units, n = 1)
+drop_units <- peak_year$total_units - lowest_year$total_units
+drop_pct <- round(drop_units / peak_year$total_units * 100, 1)
+
+tibble(
+  measure = c("Total units, 2019-2024", "Peak year", "Peak year units",
+              "Lowest year", "Lowest year units", "Drop from peak to lowest (units)",
+              "Drop from peak to lowest (%)"),
+  value = c(comma(total_6yr), peak_year$YEAR, comma(peak_year$total_units),
+            lowest_year$YEAR, comma(lowest_year$total_units), comma(drop_units),
+            paste0(drop_pct, "%"))
+)
+```
+
+```{r trend-plot}
+ggplot(production_by_year, aes(x = YEAR, y = total_units)) +
+  geom_col(fill = "#2c6e9b") +
+  geom_text(aes(label = comma(total_units)), vjust = -0.4, size = 3.5) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Housing units produced per year",
+       x = NULL, y = "Units") +
+  theme_minimal()
+```
+
+## 5. Affordability
+
+```{r afford-by-year}
+afford_by_year <- housing |>
+  group_by(YEAR, cost_group) |>
+  summarise(units = sum(QUANTITY), .groups = "drop") |>
+  group_by(YEAR) |>
+  mutate(share = units / sum(units)) |>
+  ungroup()
+
+afford_by_year |>
+  mutate(share = percent(share, accuracy = 0.1)) |>
+  pivot_wider(names_from = cost_group, values_from = c(units, share))
+```
+
+```{r afford-plot}
+ggplot(afford_by_year, aes(x = YEAR, y = units, fill = cost_group)) +
+  geom_col() +
+  scale_y_continuous(labels = comma) +
+  scale_fill_manual(values = c("#2c6e9b", "#8fb8d6", "#c9c9c9")) +
+  labs(title = "Units produced by affordability level",
+       x = NULL, y = "Units", fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r afford-detail}
+# Finer detail: each cost level
+housing |>
+  group_by(cost_label) |>
+  summarise(units = sum(QUANTITY), .groups = "drop") |>
+  mutate(share = percent(units / sum(units), accuracy = 0.1)) |>
+  arrange(desc(units))
+```
+
+```{r afford-summary}
+affordable_share <- afford_by_year |>
+  filter(cost_group == "Affordable (80% AMI or less)") |>
+  select(YEAR, units, share)
+
+affordable_total <- sum(affordable_share$units)
+affordable_total_share <- affordable_total / total_6yr
+```
+
+## 6. Housing type and tenure
+
+```{r type}
+type_by_year <- housing |>
+  group_by(YEAR, HOUSING_TYPE_DESC) |>
+  summarise(units = sum(QUANTITY), .groups = "drop")
+
+type_by_year |>
+  pivot_wider(names_from = HOUSING_TYPE_DESC, values_from = units)
+```
+
+```{r type-plot}
+ggplot(type_by_year, aes(x = YEAR, y = units, fill = HOUSING_TYPE_DESC)) +
+  geom_col() +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Units produced by housing type",
+       x = NULL, y = "Units", fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom") +
+  guides(fill = guide_legend(nrow = 2))
+```
+
+```{r multifamily-share}
+multifamily_share <- type_by_year |>
+  group_by(YEAR) |>
+  summarise(multifamily_share = sum(units[HOUSING_TYPE_DESC == "Multifamily (5 units or more)"]) / sum(units)) |>
+  mutate(multifamily_share = percent(multifamily_share, accuracy = 0.1))
+multifamily_share
+```
+
+Tenure is coded `OWN` (owner), `RNT` (rental) and `COP`, which appears as written in the data and is very small.
+
+```{r tenure}
+housing |>
+  group_by(HOUSING_TENURE) |>
+  summarise(units = sum(QUANTITY), .groups = "drop") |>
+  mutate(share = percent(units / sum(units), accuracy = 0.1))
+```
+
+## 7. Geography
+
+**By community designation** (the Metropolitan Council's classification of communities).
+
+```{r designation}
+designation_summary <- housing |>
+  group_by(COMMUNITY_DESIGNATION) |>
+  summarise(
+    units = sum(QUANTITY),
+    affordable_units = sum(QUANTITY[cost_group == "Affordable (80% AMI or less)"]),
+    .groups = "drop"
+  ) |>
+  mutate(
+    share_of_all_units = percent(units / sum(units), accuracy = 0.1),
+    affordable_share = percent(affordable_units / units, accuracy = 0.1)
+  ) |>
+  arrange(desc(units))
+
+designation_summary
+```
+
+```{r designation-plot}
+ggplot(designation_summary, aes(x = reorder(COMMUNITY_DESIGNATION, units), y = units)) +
+  geom_col(fill = "#2c6e9b") +
+  coord_flip() +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Units produced by community designation, 2019-2024",
+       x = NULL, y = "Units") +
+  theme_minimal()
+```
+
+**By county.**
+
+```{r county}
+county_summary <- housing |>
+  group_by(county) |>
+  summarise(
+    units = sum(QUANTITY),
+    affordable_units = sum(QUANTITY[cost_group == "Affordable (80% AMI or less)"]),
+    .groups = "drop"
+  ) |>
+  mutate(affordable_share = percent(affordable_units / units, accuracy = 0.1)) |>
+  arrange(desc(units))
+
+county_summary
+```
+
+**Top 10 communities by total units.**
+
+```{r top-communities}
+top_communities <- housing |>
+  group_by(CTU_NAME, COMMUNITY_DESIGNATION) |>
+  summarise(
+    units = sum(QUANTITY),
+    affordable_units = sum(QUANTITY[cost_group == "Affordable (80% AMI or less)"]),
+    .groups = "drop"
+  ) |>
+  mutate(affordable_share = percent(affordable_units / units, accuracy = 0.1)) |>
+  arrange(desc(units)) |>
+  slice_head(n = 10)
+
+top_communities
+```
+
+```{r top-plot}
+ggplot(top_communities, aes(x = reorder(CTU_NAME, units), y = units)) +
+  geom_col(fill = "#2c6e9b") +
+  coord_flip() +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Top 10 communities by units produced, 2019-2024",
+       x = NULL, y = "Units") +
+  theme_minimal()
+```
+
+## 8. Findings
+
+```{r findings-values, include=FALSE}
+# Affordable share (80% AMI or less) by year
+afford_pct <- afford_by_year |>
+  filter(cost_group == "Affordable (80% AMI or less)") |>
+  select(YEAR, share)
+afford_2019 <- afford_pct$share[afford_pct$YEAR == 2019]
+afford_2024 <- afford_pct$share[afford_pct$YEAR == 2024]
+afford_high <- afford_pct |> slice_max(share, n = 1)
+
+# Market-rate share by year
+market_pct <- afford_by_year |>
+  filter(cost_group == "Market rate")
+market_min <- min(market_pct$share)
+market_max <- max(market_pct$share)
+
+# Multifamily
+mf_units <- type_by_year |>
+  filter(HOUSING_TYPE_DESC == "Multifamily (5 units or more)") |>
+  select(YEAR, mf = units)
+mf_peak <- mf_units$mf[mf_units$YEAR == peak_year$YEAR]
+mf_low <- mf_units$mf[mf_units$YEAR == lowest_year$YEAR]
+mf_part_of_drop <- (mf_peak - mf_low) / drop_units
+
+type_share <- type_by_year |>
+  group_by(YEAR) |>
+  mutate(share = units / sum(units)) |>
+  ungroup()
+mf_share_2019_2023 <- type_share |>
+  filter(HOUSING_TYPE_DESC == "Multifamily (5 units or more)", YEAR <= 2023) |>
+  pull(share)
+mf_share_2024 <- type_share |>
+  filter(HOUSING_TYPE_DESC == "Multifamily (5 units or more)", YEAR == 2024) |> pull(share)
+sf_share_2024 <- type_share |>
+  filter(HOUSING_TYPE_DESC == "Single-Family Detached", YEAR == 2024) |> pull(share)
+
+# Geography
+top_county <- county_summary |> slice(1)
+top_designation <- designation_summary |> slice(1)
+minn_stp <- top_communities |>
+  filter(CTU_NAME %in% c("Minneapolis", "St. Paul")) |>
+  summarise(u = sum(units))
+```
+
+- **Production fell sharply.** The metro produced `r comma(total_6yr)` units over 2019-2024. Production peaked in `r peak_year$YEAR` at `r comma(peak_year$total_units)` units and fell to `r comma(lowest_year$total_units)` in `r lowest_year$YEAR`, a drop of `r comma(drop_units)` units (`r drop_pct`%).
+- **Most units were market rate.** Market-rate units were between `r percent(market_min, accuracy = 1)` and `r percent(market_max, accuracy = 1)` of units each year. Units affordable at 80% AMI or less were `r percent(affordable_total_share, accuracy = 0.1)` of all units (`r comma(affordable_total)` units). Their share was `r percent(afford_2019, accuracy = 0.1)` in 2019, peaked at `r percent(afford_high$share, accuracy = 0.1)` in `r afford_high$YEAR`, and was `r percent(afford_2024, accuracy = 0.1)` in 2024.
+- **Multifamily drove the decline.** Multifamily buildings (5+ units) were the largest housing type each year from 2019 to 2023 (`r percent(min(mf_share_2019_2023), accuracy = 1)` to `r percent(max(mf_share_2019_2023), accuracy = 1)` of units). Multifamily units fell from `r comma(mf_peak)` in `r peak_year$YEAR` to `r comma(mf_low)` in `r lowest_year$YEAR`, which accounts for about `r percent(mf_part_of_drop, accuracy = 1)` of the drop in total production. In 2024, single-family detached homes (`r percent(sf_share_2024, accuracy = 1)`) were slightly larger than multifamily (`r percent(mf_share_2024, accuracy = 1)`).
+- **Geography is concentrated.** `r top_county$county` County had the most units (`r comma(top_county$units)`). `r top_designation$COMMUNITY_DESIGNATION` communities had the most units of any designation (`r comma(top_designation$units)`). Minneapolis and St. Paul together produced `r comma(minn_stp$u)` units.
+
+## 9. Limitations
+
+- The analysis is descriptive. It shows what was produced, not why, and it does not adjust for population, income, land or demand.
+- The definition of "affordable" is my grouping of the dataset's cost levels (see section 3). Other definitions would change the shares.
+- `QUANTITY` is the dataset's unit count. How units are counted (for example permitted vs. completed) should be confirmed in the Metropolitan Council's documentation before drawing conclusions.
+- `COP` as a tenure code is used as written in the data and I have not interpreted it.
